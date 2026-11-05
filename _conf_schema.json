@@ -1,0 +1,89 @@
+{
+  "admin_qq": {
+    "type": "string",
+    "description": "审核 QQ 号（私聊）",
+    "hint": "投稿会私聊发送给这个 QQ 号进行审核；留空则不发送私聊。请填写纯数字 QQ 号。",
+    "default": ""
+  },
+  "admin_group": {
+    "type": "string",
+    "description": "审核群号",
+    "hint": "投稿会发送到这个群进行审核；留空则不发送到群。请填写纯数字群号。",
+    "default": ""
+  },
+  "checkin_points": {
+    "type": "int",
+    "description": "每日签到获得的积分",
+    "default": 10,
+    "slider": {
+      "min": 0,
+      "max": 100,
+      "step": 1
+    }
+  },
+  "submit_cost": {
+    "type": "int",
+    "description": "投稿消耗的积分",
+    "hint": "积分达到该值才能投稿，投稿成功后立即扣除；审核不通过不会退还。",
+    "default": 30,
+    "slider": {
+      "min": 0,
+      "max": 200,
+      "step": 1
+    }
+  },
+  "min_length": {
+    "type": "int",
+    "description": "投稿最少字数",
+    "default": 1,
+    "slider": {
+      "min": 0,
+      "max": 50,
+      "step": 1
+    }
+  },
+  "max_length": {
+    "type": "int",
+    "description": "投稿最多字数",
+    "hint": "按字符数计算（中文一个字算一个字符），超出会被拒绝且不扣除积分。",
+    "default": 200,
+    "slider": {
+      "min": 10,
+      "max": 1000,
+      "step": 10
+    }
+  },
+  "max_nickname_length": {
+    "type": "int",
+    "description": "公开投稿自定义昵称最多字数",
+    "hint": "仅对「公开投稿」生效；超长会拒绝投稿且不扣积分。",
+    "default": 12,
+    "slider": {
+      "min": 1,
+      "max": 30,
+      "step": 1
+    }
+  },
+  "page_size": {
+    "type": "int",
+    "description": "查询列表每页条数",
+    "default": 5,
+    "slider": {
+      "min": 1,
+      "max": 20,
+      "step": 1
+    }
+  },
+  "notify_submitter": {
+    "type": "bool",
+    "description": "审核结果通知投稿人",
+    "hint": "开启后会把通过/拒绝的结果主动发送给投稿人所在的会话。",
+    "default": true
+  },
+  "timezone": {
+    "type": "string",
+    "description": "签到判定使用的时区",
+    "hint": "IANA 时区名，例如 Asia/Shanghai。留空则使用服务器系统时区。",
+    "default": ""
+  }
+}
