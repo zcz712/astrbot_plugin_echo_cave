@@ -3,5 +3,6 @@ display_name: 回声洞
 short_desc: 签到攒积分 · 匿名/公开投稿 · 审核上墙 · 随机抽取
 desc: 每日签到领取积分，积分达标后可匿名投稿或公开昵称投稿回声洞；投稿直接发送到配置的审核 QQ 号与群号审核，通过后进入回声洞。任何人可随机抽取一条回声，用户可查询与删除自己的投稿，管理员可查询与删除全部投稿，并可加、减或设置指定 QQ 号的积分。
 version: v1.3.0
-author: dsh
+author: zzh38
+repo: https://github.com/zzh38/astrbot_plugin_echo_cave
 astrbot_version: ">=4.9.2"

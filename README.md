@@ -2,6 +2,8 @@
 
 一个给 AstrBot 用的「回声洞」插件：每天签到攒积分，攒够了就投稿，管理员审核通过后进入回声洞，任何人都能随机抽一条。
 
+> 仓库：<https://github.com/zzh38/astrbot_plugin_echo_cave> ｜ 当前版本：v1.3.0 ｜ 许可：MIT
+
 - 每日签到领积分（同一自然日只能签一次，按配置时区判定）
 - 积分达到设定值后才能投稿，投稿成功后扣除积分
 - 两种投稿方式：**匿名投稿**（`回声投稿`）与 **公开昵称投稿**（`公开投稿`）
@@ -15,9 +17,25 @@
 
 ## 安装
 
-1. 把整个 `astrbot_plugin_echo_cave` 目录放到 AstrBot 的 `data/plugins/` 下。
-2. 重启 AstrBot，或在 WebUI 的「插件」页重载插件。
-3. 打开插件配置，至少填写 **审核 QQ 号** 或 **审核群号** 中的一个。
+任选一种方式：
+
+**1. 插件市场（上架后）**
+
+在 AstrBot WebUI 的「插件」页打开插件市场，搜索「回声洞」安装即可。
+
+**2. 源码 / Git**
+
+```bash
+cd AstrBot/data/plugins
+git clone https://github.com/zzh38/astrbot_plugin_echo_cave.git
+```
+
+**3. 压缩包或手动复制**
+
+把整个 `astrbot_plugin_echo_cave` 目录放到 AstrBot 的 `data/plugins/` 下。
+
+安装完成后重启 AstrBot，或在 WebUI 的「插件」页重载插件，
+打开插件配置并至少填写 **审核 QQ 号** 或 **审核群号** 中的一个。
 
 > 插件只依赖 Python 标准库；Windows 上额外安装 `tzdata`（`requirements.txt` 已声明），
 > 这样 `timezone = Asia/Shanghai` 之类的 IANA 时区名才能生效。
@@ -217,6 +235,7 @@ astrbot_plugin_echo_cave/
 ├── _conf_schema.json    # WebUI 配置项定义
 ├── requirements.txt     # 依赖（仅 Windows 需要 tzdata）
 ├── README.md
+├── LICENSE              # MIT
 └── tests/
     ├── stub_astrbot.py  # astrbot 模块桩
     └── test_plugin.py   # 单元测试
