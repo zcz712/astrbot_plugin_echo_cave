@@ -6,7 +6,8 @@
 - 公开投稿展示昵称，可在消息末尾自定义，不填则使用原昵称；
 - 投稿会发送到配置的审核 QQ / 审核群，由管理员审核；
 - 审核通过后进入回声洞，任何人都可以随机抽取一条；
-- 用户可以查询、删除自己的投稿；管理员可以查询、删除全部投稿。
+- 用户可以查询、删除自己的投稿；管理员可以查询、删除全部投稿；
+- 通过 ``points_api`` 向其他插件提供积分查询与调整接口（见 README「对外积分接口」）。
 
 关于「不破坏缓存」：
 1. 提示词缓存：本插件只注册普通指令处理器，不注册 on_llm_request 等钩子，
@@ -34,6 +35,18 @@ from zoneinfo import ZoneInfo
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
+
+try:  # 正常安装时，AstrBot 以 data.plugins.<插件名>.main 的方式导入
+    from .echo_cave_points import (
+        EchoCavePointsAPI,
+        PointsAPIError,
+        user_record,
+    )
+except ImportError:  # pragma: no cover - 以顶层模块加载时（例如单元测试）
+    import sys as _sys
+
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from echo_cave_points import EchoCavePointsAPI, PointsAPIError, user_record
 
 PLUGIN_NAME = "astrbot_plugin_echo_cave"
 DATA_FILE_NAME = "echo_cave.json"
@@ -246,6 +259,12 @@ class EchoCavePlugin(Star):
         self.config: dict[str, Any] = config if config is not None else {}
         self._data_dir = _resolve_data_dir()
         self._store = EchoCaveStore(self._data_dir / DATA_FILE_NAME)
+        # 对外积分接口：其他插件通过 star_cls.points_api 调用，与指令共用同一份数据
+        self.points_api = EchoCavePointsAPI(
+            self._store,
+            max_points=MAX_USER_POINTS,
+            today=self._today,
+        )
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -425,29 +444,6 @@ class EchoCavePlugin(Star):
         return ""
 
     @staticmethod
-    def _user_record(data: dict[str, Any], key: str) -> dict[str, Any]:
-        """取出并规范化积分记录。"""
-        user = data["users"].get(key)
-        if not isinstance(user, dict):
-            user = {}
-            data["users"][key] = user
-        try:
-            user["points"] = max(0, int(user.get("points", 0)))
-        except (TypeError, ValueError):
-            user["points"] = 0
-        try:
-            user["streak"] = max(0, int(user.get("streak", 0)))
-        except (TypeError, ValueError):
-            user["streak"] = 0
-        try:
-            user["total_checkin"] = max(0, int(user.get("total_checkin", 0)))
-        except (TypeError, ValueError):
-            user["total_checkin"] = 0
-        if not isinstance(user.get("last_checkin"), str):
-            user["last_checkin"] = ""
-        return user
-
-    @staticmethod
     def _parse_id(token: str) -> int | None:
         """把 ``#12`` / ``１２`` / ``12`` 解析为整数 ID。"""
         cleaned = token.strip().lstrip("#＃").strip()
@@ -540,7 +536,7 @@ class EchoCavePlugin(Star):
         balance = 0
         streak = 0
         async with self._store.transaction() as data:
-            user = self._user_record(data, key)
+            user = user_record(data, key)
             if user["last_checkin"] == today:
                 state = "repeat"
                 balance = user["points"]
@@ -644,7 +640,7 @@ class EchoCavePlugin(Star):
         echo: dict[str, Any] | None = None
 
         async with self._store.transaction() as data:
-            user = self._user_record(data, key)
+            user = user_record(data, key)
             balance = user["points"]
             if balance >= cost:
                 user["points"] = balance - cost
@@ -1113,17 +1109,18 @@ class EchoCavePlugin(Star):
             )
 
         capped = False
-        async with self._store.transaction() as data:
-            user = self._user_record(data, target_key)
-            before = int(user["points"])
-            if mode == "reduce":
-                after = max(0, before - amount)
+        try:
+            if mode == "add":
+                change = await self.points_api.add_points(target_key, amount)
+            elif mode == "reduce":
+                change = await self.points_api.reduce_points(target_key, amount)
             else:
-                after = before + amount if mode == "add" else amount
-                if after > MAX_USER_POINTS:
-                    after = MAX_USER_POINTS
-                    capped = True
-            user["points"] = after
+                change = await self.points_api.set_points(target_key, amount)
+        except PointsAPIError as exc:
+            return f"调整积分失败：{exc}"
+        before, after = change.before, change.after
+        if mode == "add" and before + amount > MAX_USER_POINTS:
+            capped = True
 
         label = self._target_label(event, target_key)
         note = f"（积分上限 {MAX_USER_POINTS}）" if capped else ""
@@ -1182,15 +1179,10 @@ class EchoCavePlugin(Star):
     @filter.command("积分", alias={"我的积分", "查询积分"})
     async def cmd_points(self, event: AstrMessageEvent):
         """查询自己的积分与今日签到状态。"""
-        key = self._user_key(event)
-        data = await self._store.read()
-        user = data["users"].get(key)
-        if not isinstance(user, dict):
-            user = {"points": 0, "last_checkin": "", "streak": 0}
-
-        points = int(user.get("points") or 0)
-        streak = int(user.get("streak") or 0)
-        checked_in = user.get("last_checkin") == self._today()
+        profile = await self.points_api.get_profile(self._user_key(event))
+        points = int(profile["points"])
+        streak = int(profile["streak"])
+        checked_in = bool(profile["checked_in_today"])
         cost = self._submit_cost()
 
         lines = [
@@ -1237,3 +1229,26 @@ class EchoCavePlugin(Star):
             ]
         )
         yield event.plain_result(text)
+
+
+def get_points_api(context: Context) -> EchoCavePointsAPI | None:
+    """从 AstrBot 的 Context 取出回声洞积分接口。
+
+    其他插件可以直接调用本函数，也可以按同样的方式自行从插件注册表获取::
+
+        meta = context.get_registered_star("astrbot_plugin_echo_cave")
+        api = meta.star_cls.points_api if meta and meta.star_cls else None
+
+    Returns:
+        积分接口；插件未加载、被禁用或尚未初始化时返回 ``None``。
+    """
+    try:
+        metadata = context.get_registered_star(PLUGIN_NAME)
+    except Exception:
+        return None
+    if metadata is None or getattr(metadata, "activated", True) is False:
+        return None
+    star = getattr(metadata, "star_cls", None)
+    if star is None:
+        return None
+    return getattr(star, "points_api", None)

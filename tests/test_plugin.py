@@ -16,6 +16,7 @@ import sys
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -134,6 +135,7 @@ class FakeContext:
         self.sent: list[tuple[str, str]] = []
         self.config = {"wake_prefix": ["/"]}
         self.platform_manager = FakePlatformManager()
+        self.registered: dict[str, object] = {}
 
     async def send_message(self, umo, message_chain) -> bool:
         text = "".join(part.get("text", "") for part in message_chain.chain)
@@ -142,6 +144,9 @@ class FakeContext:
 
     def get_config(self) -> dict:
         return self.config
+
+    def get_registered_star(self, name: str):
+        return self.registered.get(name)
 
 
 class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
@@ -690,6 +695,105 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
             self.plugin.cmd_points_add, self.admin_event("积分增加 10 aiocqhttp:")
         )
         self.assertIn("QQ 号格式不正确", texts[0])
+
+    # ------------------------------------------------------------------
+    # 对外积分接口
+    # ------------------------------------------------------------------
+    async def test_points_api_is_exposed(self):
+        api = self.plugin.points_api
+        self.assertIsInstance(api, main.EchoCavePointsAPI)
+        self.assertEqual(api.API_VERSION, main.EchoCavePointsAPI.API_VERSION)
+        self.assertEqual(await api.get_points("10001"), 0)
+
+    async def test_points_api_add_and_read(self):
+        api = self.plugin.points_api
+        change = await api.add_points("10001", 50)
+        self.assertEqual((change.before, change.after, change.delta), (0, 50, 50))
+        self.assertEqual(await api.get_points("10001"), 50)
+
+        texts = await self.run_command(self.plugin.cmd_points, self.event("积分"))
+        self.assertIn("我的积分：50", texts[0])
+
+    async def test_points_api_reduce_and_floor(self):
+        api = self.plugin.points_api
+        await api.set_points("10001", 10)
+        change = await api.reduce_points("10001", 50)
+        self.assertEqual(change.after, 0)
+        self.assertEqual(await api.get_points("10001"), 0)
+
+    async def test_points_api_profile_after_checkin(self):
+        await self.checkin()
+        profile = await self.plugin.points_api.get_profile("10001")
+        self.assertEqual(profile["points"], 100)
+        self.assertEqual(profile["streak"], 1)
+        self.assertTrue(profile["checked_in_today"])
+
+    async def test_points_api_full_key_and_platform(self):
+        api = self.plugin.points_api
+        change = await api.add_points("aiocqhttp:10002", 5)
+        self.assertEqual(change.key, "aiocqhttp:10002")
+        self.assertEqual(await api.get_points("10002"), 5)
+        profile = await api.get_profile("10002")
+        self.assertEqual(profile["platform"], "aiocqhttp")
+        self.assertEqual(profile["user_id"], "10002")
+
+    async def test_points_api_leaderboard(self):
+        api = self.plugin.points_api
+        await api.set_points("10001", 30)
+        await api.set_points("10002", 80)
+        await api.set_points("10003", 0)
+
+        rows = await api.get_leaderboard(limit=10)
+        self.assertEqual([row["user_id"] for row in rows], ["10002", "10001"])
+        self.assertEqual(rows[0]["points"], 80)
+
+        filtered = await api.get_leaderboard(platform="aiocqhttp")
+        self.assertEqual(len(filtered), 2)
+
+    async def test_points_api_invalid_input(self):
+        api = self.plugin.points_api
+        with self.assertRaises(main.PointsAPIError):
+            await api.add_points("", 1)
+        with self.assertRaises(main.PointsAPIError):
+            await api.add_points("10001", -1)
+        with self.assertRaises(main.PointsAPIError):
+            await api.add_points("10001", main.MAX_USER_POINTS + 1)
+        with self.assertRaises(main.PointsAPIError):
+            await api.add_points("10001", 1, platform="a:b")
+        with self.assertRaises(main.PointsAPIError):
+            await api.get_points("bad id")
+
+    async def test_points_api_caps_add(self):
+        api = self.plugin.points_api
+        await api.set_points("10001", main.MAX_USER_POINTS - 1)
+        change = await api.add_points("10001", 10)
+        self.assertEqual(change.after, main.MAX_USER_POINTS)
+        self.assertEqual(change.delta, 1)
+
+    async def test_admin_command_uses_points_api(self):
+        await self.run_command(
+            self.plugin.cmd_points_add, self.admin_event("积分增加 7 10002")
+        )
+        self.assertEqual(await self.plugin.points_api.get_points("10002"), 7)
+
+    async def test_get_points_api_helper(self):
+        self.context.registered["astrbot_plugin_echo_cave"] = SimpleNamespace(
+            activated=True, star_cls=self.plugin
+        )
+        self.assertIs(main.get_points_api(self.context), self.plugin.points_api)
+
+    async def test_get_points_api_helper_returns_none(self):
+        self.assertIsNone(main.get_points_api(self.context))
+
+        self.context.registered["astrbot_plugin_echo_cave"] = SimpleNamespace(
+            activated=False, star_cls=self.plugin
+        )
+        self.assertIsNone(main.get_points_api(self.context))
+
+        self.context.registered["astrbot_plugin_echo_cave"] = SimpleNamespace(
+            activated=True, star_cls=None
+        )
+        self.assertIsNone(main.get_points_api(self.context))
 
     # ------------------------------------------------------------------
     # 持久化与容错

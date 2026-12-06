@@ -2,7 +2,7 @@
 
 一个给 AstrBot 用的「回声洞」插件：每天签到攒积分，攒够了就投稿，管理员审核通过后进入回声洞，任何人都能随机抽一条。
 
-> 仓库：<https://github.com/zzh38/astrbot_plugin_echo_cave> ｜ 当前版本：v1.3.0 ｜ 许可：MIT
+> 仓库：<https://github.com/zzh38/astrbot_plugin_echo_cave> ｜ 当前版本：v1.4.0 ｜ 许可：MIT
 
 - 每日签到领积分（同一自然日只能签一次，按配置时区判定）
 - 积分达到设定值后才能投稿，投稿成功后扣除积分
@@ -14,6 +14,7 @@
 - 任何人可用指令随机抽取一条已通过的回声
 - 用户可以查询、删除自己的投稿；管理员可以查询、删除全部投稿
 - 管理员可以加、减或设置指定 QQ 号的积分（不填 QQ 号默认操作自己）
+- 对外提供积分接口 `EchoCavePointsAPI`，其他插件可查询、增减、设置积分
 
 ## 安装
 
@@ -179,6 +180,76 @@ git clone https://github.com/zzh38/astrbot_plugin_echo_cave.git
 - 调整后回复会显示「原积分 → 新积分」，方便核对。
 - 被调整的 QQ 号即使从未签到过也会自动创建积分记录，可以直接参与投稿。
 
+## 对外积分接口（供其他插件调用）
+
+插件把积分能力封装成 `EchoCavePointsAPI`（`echo_cave_points.py`），其他插件不用改源码、
+也不用自己读写 JSON 文件。接口与插件指令共用同一个数据文件和同一把 `asyncio.Lock`，
+调用方的增减会立即生效，不会和签到、投稿并发覆盖。
+
+### 获取接口
+
+通过 AstrBot 的插件注册表拿当前插件实例，再读取 `points_api`：
+
+```python
+meta = self.context.get_registered_star("astrbot_plugin_echo_cave")
+api = meta.star_cls.points_api if meta and meta.star_cls else None
+if api is None:
+    # 插件未安装、未启用或加载失败
+    return
+```
+
+也可以直接调用插件提供的辅助函数（需要能导入 `main` 模块）：
+
+```python
+from astrbot_plugin_echo_cave.main import get_points_api
+
+api = get_points_api(self.context)
+```
+
+### 方法
+
+| 方法 | 说明 |
+| --- | --- |
+| `await api.get_points(user_id, platform="aiocqhttp")` | 当前积分，没有记录时返回 `0` |
+| `await api.get_profile(user_id, platform=...)` | 积分、最近签到日期、连续天数、总签到次数、今日是否已签到 |
+| `await api.add_points(user_id, amount, platform=...)` | 增加积分，返回 `PointsChange`，超过上限会截断 |
+| `await api.reduce_points(user_id, amount, platform=...)` | 减少积分，最低扣到 `0` |
+| `await api.set_points(user_id, amount, platform=...)` | 直接把积分设置为指定值 |
+| `await api.get_leaderboard(limit=10, platform=None)` | 排行榜（只含正积分），按积分从高到低排序 |
+
+`PointsChange` 字段：`key`、`action`（`add`/`reduce`/`set`）、`requested`、`before`、
+`after`、`delta`。
+
+`user_id` 填 QQ 号即可，默认平台 `aiocqhttp`；也可以传完整键 `aiocqhttp:123456`，
+或用 `platform` 参数指定其他平台。参数非法时抛 `PointsAPIError`（`ValueError` 子类），
+不会写坏数据。
+
+### 示例：别的插件签到后调用回声洞积分
+
+```python
+from astrbot.api.event import filter, AstrMessageEvent
+
+
+@filter.command("打卡")
+async def my_checkin(self, event: AstrMessageEvent):
+    meta = self.context.get_registered_star("astrbot_plugin_echo_cave")
+    api = meta.star_cls.points_api if meta and meta.star_cls else None
+    if api is None:
+        yield event.plain_result("回声洞插件未启用")
+        return
+
+    change = await api.add_points(event.get_sender_id(), 5)
+    yield event.plain_result(f"积分 +5，当前 {change.after} 分")
+```
+
+### 注意事项
+
+- **不要自己新建 `EchoCavePointsAPI`**：必须从插件实例上取，否则会拿到另一把锁，并发写入可能互相覆盖。
+- 插件重载后旧接口对象会失效；建议每次用到时重新获取，或只在当前消息处理里缓存。
+- 所有方法都是协程，需要在 `async def` 中 `await`。
+- 接口版本为 `API_VERSION = 1`，后续只会做向后兼容的扩展。
+- 若调用方需要“原子地扣积分并做别的事”，目前接口按单次操作加锁；跨插件事务请自行用业务标记规避重复执行。
+
 ## 数据存储
 
 - 位置：`data/plugin_data/astrbot_plugin_echo_cave/echo_cave.json`
@@ -223,14 +294,16 @@ python tests/test_plugin.py -v
 覆盖：签到（重复签到、多用户、跨会话共享）、投稿门槛、字数上下限、控制字符清理、
 多行内容、匿名/公开两种投稿（默认昵称、`|` 自定义昵称、`昵称：` 行、昵称清洗与超长）、
 审核通过/拒绝、重复审核、随机抽取（匿名/公开展示）、我的投稿方式标签、本人删除/越权删除、
-管理员查询与删除、管理员加/减/设置积分、审核 QQ 与群号双目标、审核配置缺失/格式错误、
-跨实例持久化、数据文件损坏恢复、审核目标发送失败等 50 个用例。
+管理员查询与删除、管理员加/减/设置积分、对外积分接口（查询、加/减/设置、排行榜、档案、
+参数校验、接口发现）、审核 QQ 与群号双目标、审核配置缺失/格式错误、跨实例持久化、
+数据文件损坏恢复、审核目标发送失败等 61 个用例。
 
 ## 目录结构
 
 ```text
 astrbot_plugin_echo_cave/
 ├── main.py              # 插件实现
+├── echo_cave_points.py  # 对外积分接口（EchoCavePointsAPI）
 ├── metadata.yaml        # 插件元数据
 ├── _conf_schema.json    # WebUI 配置项定义
 ├── requirements.txt     # 依赖（仅 Windows 需要 tzdata）
