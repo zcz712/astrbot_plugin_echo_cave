@@ -1,5 +1,7 @@
 """回声洞积分对外接口。
 
+作者：涨伥子
+
 其他插件通过 AstrBot 的插件注册表取得本插件实例，再访问 ``points_api``::
 
     meta = context.get_registered_star("astrbot_plugin_echo_cave")

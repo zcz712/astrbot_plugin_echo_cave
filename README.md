@@ -2,7 +2,7 @@
 
 一个给 AstrBot 用的「回声洞」插件：每天签到攒积分，攒够了就投稿，管理员审核通过后进入回声洞，任何人都能随机抽一条。
 
-> 仓库：<https://github.com/zzh38/astrbot_plugin_echo_cave> ｜ 当前版本：v1.4.0 ｜ 许可：MIT
+> 仓库：<https://github.com/zzh38/astrbot_plugin_echo_cave> ｜ 当前版本：v1.4.1 ｜ 作者：涨伥子（[@zzh38](https://github.com/zzh38)） ｜ 许可：MIT
 
 - 每日签到领积分（同一自然日只能签一次，按配置时区判定）
 - 积分达到设定值后才能投稿，投稿成功后扣除积分
@@ -313,6 +313,10 @@ astrbot_plugin_echo_cave/
     ├── stub_astrbot.py  # astrbot 模块桩
     └── test_plugin.py   # 单元测试
 ```
+
+## 作者
+
+涨伥子（GitHub：[@zzh38](https://github.com/zzh38)）
 
 ## 许可
 
