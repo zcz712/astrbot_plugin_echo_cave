@@ -1,35 +1,33 @@
-"""回声洞插件（astrbot_plugin_echo_cave）。
+"""回声洞插件（astrbot_plugin_echo_cave）v2。
 
 作者：涨伥子
 
 功能概览：
-- 每日签到领取积分（同一自然日仅一次）；
-- 积分达到配置值后可投稿，分「匿名投稿」与「公开投稿」两种方式；
-- 公开投稿展示昵称，可在消息末尾自定义，不填则使用原昵称；
-- 投稿会发送到配置的审核 QQ / 审核群，由管理员审核；
-- 审核通过后进入回声洞，任何人都可以随机抽取一条；
+
+- 匿名 / 公开投稿，投稿先进入审核；
+- 管理员审核通过后进入回声洞，任何人都可以随机抽取；
 - 用户可以查询、删除自己的投稿；管理员可以查询、删除全部投稿；
-- 通过 ``points_api`` 向其他插件提供积分查询与调整接口（见 README「对外积分接口」）。
+- 积分（签到、查询、加减）已拆分到 ``astrbot_plugin_points``；
+- 投稿计费可选：未安装/未链接积分插件，或本插件收费开关关闭时免费；
+  已链接且开启收费时，通过积分插件的「预留 → 写回声 → 结算」完成扣分。
+
+依赖方向：回声洞 → 积分插件（单向）。未安装积分插件时本插件仍可独立运行。
 
 关于「不破坏缓存」：
 1. 提示词缓存：本插件只注册普通指令处理器，不注册 on_llm_request 等钩子，
-   也不会修改 system_prompt / extra_user_content_parts / 对话上下文，
-   因此不会让模型服务端的提示词缓存失效（不会造成价格与首字延迟飙升）。
-2. 数据缓存：插件不在内存中长期持有数据副本。每次读写都从磁盘读取最新文件，
-   写入使用「临时文件 + os.replace 原子替换」，并在 asyncio.Lock 下串行执行，
-   因此不会出现脏缓存、半截文件或并发覆盖。
+   也不会修改 system_prompt / extra_user_content_parts / 对话上下文。
+2. 数据缓存：每次读写都从磁盘读取最新文件，写入使用「临时文件 + os.replace
+   原子替换」，并在 asyncio.Lock 下串行执行。
 """
 
 from __future__ import annotations
 
-import asyncio
-import json
-import os
+import contextlib
+import inspect
 import random
 import re
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone, tzinfo
+import uuid
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -39,27 +37,49 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
 try:  # 正常安装时，AstrBot 以 data.plugins.<插件名>.main 的方式导入
-    from .echo_cave_points import (
-        EchoCavePointsAPI,
-        PointsAPIError,
-        user_record,
+    from .echo_store import (
+        DATA_FILE_NAME,
+        MODE_ANONYMOUS,
+        MODE_PUBLIC,
+        STATUS_APPROVED,
+        STATUS_PENDING,
+        STATUS_REJECTED,
+        EchoCaveStore,
+        resolve_data_dir,
+    )
+    from .migration import archive_legacy_file, migrate_legacy_echoes
+    from .points_client import (
+        InsufficientPointsError,
+        PointsClient,
+        PointsClientError,
+        get_points_api,
     )
 except ImportError:  # pragma: no cover - 以顶层模块加载时（例如单元测试）
     import sys as _sys
 
     _sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from echo_cave_points import EchoCavePointsAPI, PointsAPIError, user_record
+    from echo_store import (  # type: ignore[no-redef]
+        DATA_FILE_NAME,
+        MODE_ANONYMOUS,
+        MODE_PUBLIC,
+        STATUS_APPROVED,
+        STATUS_PENDING,
+        STATUS_REJECTED,
+        EchoCaveStore,
+        resolve_data_dir,
+    )
+    from migration import (  # type: ignore[no-redef]
+        archive_legacy_file,
+        migrate_legacy_echoes,
+    )
+    from points_client import (  # type: ignore[no-redef]
+        InsufficientPointsError,
+        PointsClient,
+        PointsClientError,
+        get_points_api,
+    )
 
 PLUGIN_NAME = "astrbot_plugin_echo_cave"
-DATA_FILE_NAME = "echo_cave.json"
-SCHEMA_VERSION = 2
-
-STATUS_PENDING = "pending"
-STATUS_APPROVED = "approved"
-STATUS_REJECTED = "rejected"
-
-MODE_ANONYMOUS = "anonymous"
-MODE_PUBLIC = "public"
 
 STATUS_LABELS = {
     STATUS_PENDING: "待审核",
@@ -87,8 +107,6 @@ APPROVE_WORDS = {"通过", "同意", "批准", "approve", "pass", "ok", "yes", "
 REJECT_WORDS = {"拒绝", "驳回", "reject", "deny", "no", "n", "0"}
 
 MAX_PREVIEW_LEN = 36
-# 单用户积分上限，避免管理员误操作写入过大的数值
-MAX_USER_POINTS = 1_000_000
 
 # 公开投稿时，最后一行写「昵称：xxx」即可自定义昵称
 NICKNAME_LINE_RE = re.compile(
@@ -96,29 +114,17 @@ NICKNAME_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+TOGGLE_ON_WORDS = {"开", "开启", "打开", "启用", "on", "true", "1", "yes", "y"}
+TOGGLE_OFF_WORDS = {"关", "关闭", "关上", "停用", "off", "false", "0", "no", "n"}
+
 
 def _resolve_data_dir() -> Path:
-    """返回插件数据目录 ``data/plugin_data/<插件名>``。
-
-    数据放在 AstrBot 的 data 目录下，而不是插件自身目录，
-    这样插件更新或重装时数据不会丢失。
-    """
-    try:
-        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-    except ImportError:  # pragma: no cover - 仅用于脱离 AstrBot 的单元测试
-        root = Path("data")
-    else:
-        root = Path(get_astrbot_data_path())
-    return root / "plugin_data" / PLUGIN_NAME
+    """返回插件数据目录；保留为模块级函数，便于测试替换。"""
+    return resolve_data_dir()
 
 
 def _sanitize_content(text: str) -> str:
-    """清理投稿内容中的控制字符，避免破坏消息结构。
-
-    - 保留换行与制表符；
-    - 去除零宽字符（如 \\u200b）及其他 C0 控制字符；
-    - 去除首尾空白。
-    """
+    """清理投稿内容中的控制字符，避免破坏消息结构。"""
     kept = []
     for char in text:
         if char in ("\n", "\t"):
@@ -130,162 +136,117 @@ def _sanitize_content(text: str) -> str:
     return "".join(kept).strip()
 
 
-class EchoCaveStore:
-    """回声洞 JSON 数据仓库（无内存缓存）。
-
-    每次操作都会从磁盘读取最新内容，写入时先写临时文件再原子替换目标文件，
-    因此不会出现「内存里是新数据、磁盘上是旧数据」这类缓存不一致问题。
-
-    数据结构::
-
-        {
-            "schema_version": 1,
-            "next_id": 3,
-            "users": {"<平台>:<用户>": {"points": 10, "last_checkin": "2026-11-03",
-                                       "streak": 1, "total_checkin": 1}},
-            "echoes": {"1": {"id": 1, "content": "...", "status": "approved", ...}}
-        }
-    """
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._lock = asyncio.Lock()
-
-    @staticmethod
-    def _empty() -> dict[str, Any]:
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "next_id": 1,
-            "users": {},
-            "echoes": {},
-        }
-
-    def _normalize(self, raw: Any) -> dict[str, Any]:
-        """把任意读到的 JSON 内容规范化为预期结构。"""
-        data = dict(raw) if isinstance(raw, dict) else self._empty()
-
-        users = data.get("users")
-        data["users"] = users if isinstance(users, dict) else {}
-
-        echoes = data.get("echoes")
-        data["echoes"] = echoes if isinstance(echoes, dict) else {}
-
-        # 旧版本数据没有投稿方式/昵称字段，这里补默认值（按匿名处理）
-        for item in data["echoes"].values():
-            if isinstance(item, dict):
-                item.setdefault("mode", MODE_ANONYMOUS)
-                item.setdefault("nickname", "")
-
-        try:
-            next_id = int(data.get("next_id", 1))
-        except (TypeError, ValueError):
-            next_id = 1
-
-        max_id = 0
-        for key in data["echoes"]:
-            try:
-                max_id = max(max_id, int(key))
-            except (TypeError, ValueError):
-                continue
-
-        data["next_id"] = max(1, next_id, max_id + 1)
-        data["schema_version"] = SCHEMA_VERSION
-        return data
-
-    def _quarantine_sync(self) -> None:
-        """把损坏的数据文件改名备份，避免下次读取继续报错。"""
-        target = self._path.with_name(
-            f"{self._path.name}.broken-{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        )
-        try:
-            os.replace(self._path, target)
-        except OSError:
-            logger.exception("回声洞：备份损坏的数据文件失败：%s", self._path)
-            return
-        logger.error("回声洞：数据文件已损坏，已备份为 %s，将使用空数据启动。", target)
-
-    def _load_sync(self) -> dict[str, Any]:
-        if not self._path.exists():
-            return self._empty()
-        try:
-            text = self._path.read_text(encoding="utf-8")
-        except OSError:
-            logger.exception("回声洞：读取数据文件失败：%s", self._path)
-            return self._empty()
-        if not text.strip():
-            return self._empty()
-        try:
-            raw = json.loads(text)
-        except json.JSONDecodeError:
-            self._quarantine_sync()
-            return self._empty()
-        return self._normalize(raw)
-
-    def _save_sync(self, data: dict[str, Any]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, ensure_ascii=False, indent=2)
-        tmp_path = self._path.with_name(f"{self._path.name}.{os.getpid()}.tmp")
-        try:
-            tmp_path.write_text(payload, encoding="utf-8")
-            os.replace(tmp_path, self._path)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    logger.warning("回声洞：清理临时文件失败：%s", tmp_path)
-
-    async def read(self) -> dict[str, Any]:
-        """读取一份数据快照（每次都读磁盘，不使用内存缓存）。"""
-        async with self._lock:
-            return await asyncio.to_thread(self._load_sync)
-
-    @asynccontextmanager
-    async def transaction(self) -> AsyncIterator[dict[str, Any]]:
-        """读-改-写事务：正常退出时原子落盘，异常时放弃本次修改。
-
-        事务内不要执行网络请求等耗时操作，以免长时间占用数据锁。
-        """
-        async with self._lock:
-            data = await asyncio.to_thread(self._load_sync)
-            yield data
-            await asyncio.to_thread(self._save_sync, data)
-
-
 class EchoCavePlugin(Star):
     """回声洞插件主类。"""
 
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context, config)
-        # 保留配置对象引用（AstrBotConfig 是 dict 子类，WebUI 修改后即时生效）
         self.config: dict[str, Any] = config if config is not None else {}
         self._data_dir = _resolve_data_dir()
         self._store = EchoCaveStore(self._data_dir / DATA_FILE_NAME)
-        # 对外积分接口：其他插件通过 star_cls.points_api 调用，与指令共用同一份数据
-        self.points_api = EchoCavePointsAPI(
-            self._store,
-            max_points=MAX_USER_POINTS,
-            today=self._today,
-        )
+        self._points = PointsClient(context)
+
+    @property
+    def store(self) -> EchoCaveStore:
+        """数据仓库（供测试与内部使用）。"""
+        return self._store
+
+    @property
+    def points_api(self) -> Any | None:
+        """只读代理：积分插件的 ``points_api``；未安装/未激活时为 ``None``。"""
+        return self._points.resolve()
 
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
     async def initialize(self) -> None:
-        """插件激活时准备数据目录，并检查必要的配置。"""
+        """迁移旧数据、必要时归档，并对账未完成的积分结算。"""
         self._data_dir.mkdir(parents=True, exist_ok=True)
         if not self._admin_targets():
             logger.warning(
                 "回声洞：尚未配置「审核 QQ」或「审核群」，投稿将无法发送给管理员审核。",
             )
+        migrated = await migrate_legacy_echoes(self._store, self._data_dir)
+        if migrated:
+            logger.info("回声洞：迁移了 %s 条旧回声。", migrated)
+        archive_legacy_file(self._data_dir)
+        await self._reconcile_payments()
         logger.info("回声洞插件已加载，数据目录：%s", self._data_dir)
 
     async def terminate(self) -> None:
-        """插件卸载/重载时调用。数据均即时落盘，无需额外处理。"""
         logger.info("回声洞插件已卸载。")
 
+    async def _reconcile_payments(self) -> int:
+        """启动对账：补结算 / 标记失败的积分预留。"""
+        api = self._points.resolve()
+        if api is None:
+            return 0
+        data = await self._store.read()
+        pending = [
+            echo
+            for echo in data["echoes"].values()
+            if isinstance(echo, dict)
+            and echo.get("status") == STATUS_PENDING
+            and isinstance(echo.get("payment"), dict)
+            and echo["payment"].get("mode") == "points"
+            and echo["payment"].get("status") in ("held", "commit_failed")
+        ]
+        fixed = 0
+        for echo in pending:
+            reservation_id = str(echo["payment"].get("reservation_id") or "")
+            if not reservation_id:
+                continue
+            try:
+                reservation = await self._points.get_reservation(reservation_id)
+            except PointsClientError:
+                logger.exception("回声洞：对账时读取预留 %s 失败。", reservation_id)
+                continue
+
+            if reservation is not None and reservation.status == "held":
+                try:
+                    await self._points.commit(reservation_id)
+                except PointsClientError:
+                    logger.exception("回声洞：补结算预留 %s 失败。", reservation_id)
+                    # 结算失败可能因为预留恰好过期/被释放，复查后再决定
+                    try:
+                        latest = await self._points.get_reservation(reservation_id)
+                    except PointsClientError:
+                        latest = None
+                    if latest is None or latest.status in ("released", "expired"):
+                        await self._reject_unpaid_echo(echo)
+                        fixed += 1
+                    continue
+                await self._store.update_payment(
+                    echo["id"], status="settled", settled_at=self._timestamp()
+                )
+                fixed += 1
+            elif reservation is not None and reservation.status == "committed":
+                await self._store.update_payment(
+                    echo["id"], status="settled", settled_at=self._timestamp()
+                )
+                fixed += 1
+            elif reservation is None or reservation.status in ("released", "expired"):
+                await self._reject_unpaid_echo(echo)
+                fixed += 1
+        if fixed:
+            logger.info("回声洞：启动对账修复了 %s 条积分支付记录。", fixed)
+        return fixed
+
+    async def _reject_unpaid_echo(self, echo: dict[str, Any]) -> None:
+        """把积分结算失败的待审核回声标记为拒绝，并通知投稿人。"""
+        await self._store.update_payment(echo["id"], status="failed")
+        updated = await self._store.update_echo(
+            echo["id"],
+            status=STATUS_REJECTED,
+            reject_reason="积分结算失败",
+            reviewed_at=self._timestamp(),
+            reviewed_by="系统自动",
+        )
+        if updated is not None:
+            await self._notify_review_result(updated)
+
     # ------------------------------------------------------------------
-    # 配置读取（每次读取，避免配置缓存过期）
+    # 配置读取
     # ------------------------------------------------------------------
     def _cfg_int(self, key: str, default: int, minimum: int = 0) -> int:
         try:
@@ -294,11 +255,11 @@ class EchoCavePlugin(Star):
             value = default
         return max(minimum, value)
 
-    def _checkin_points(self) -> int:
-        return self._cfg_int("checkin_points", 10)
-
     def _submit_cost(self) -> int:
         return self._cfg_int("submit_cost", 30)
+
+    def _require_points(self) -> bool:
+        return bool(self.config.get("require_points", True))
 
     def _min_length(self) -> int:
         return self._cfg_int("min_length", 1)
@@ -317,11 +278,6 @@ class EchoCavePlugin(Star):
         return min(self._cfg_int("max_nickname_length", 12, minimum=1), 30)
 
     def _resolve_platform_id(self, event: AstrMessageEvent | None = None) -> str:
-        """找出 OneBot(aiocqhttp) 平台实例 ID，用于按 QQ 号/群号发送。
-
-        审核目标配置的是 QQ 号与群号，因此优先选择 aiocqhttp 适配器实例；
-        找不到时退回当前事件的平台，最后退回约定的 ``aiocqhttp``。
-        """
         try:
             instances = self.context.platform_manager.get_insts()
         except Exception:
@@ -339,25 +295,21 @@ class EchoCavePlugin(Star):
 
     @staticmethod
     def _digits(value: Any) -> str:
-        """只保留纯数字配置值，非法内容按未配置处理。"""
         text = str(value or "").strip()
         return text if text.isdigit() else ""
 
     def _admin_config_present(self) -> bool:
-        """配置里是否填写了审核 QQ 或审核群（不校验格式）。"""
         return bool(
             str(self.config.get("admin_qq") or "").strip()
             or str(self.config.get("admin_group") or "").strip()
         )
 
     def _admin_targets(self, event: AstrMessageEvent | None = None) -> list[str]:
-        """根据配置的审核 QQ 号与审核群号生成主动消息目标。"""
         raw_qq = str(self.config.get("admin_qq") or "").strip()
         raw_group = str(self.config.get("admin_group") or "").strip()
         qq = self._digits(raw_qq)
         group = self._digits(raw_group)
         invalid = bool((raw_qq and not qq) or (raw_group and not group))
-        # 格式错误只提示一次，避免每条指令都刷日志
         if invalid and not getattr(self, "_admin_config_warned", False):
             self._admin_config_warned = True
             logger.warning("回声洞：审核 QQ/群号必须是纯数字，当前配置已被忽略。")
@@ -380,7 +332,6 @@ class EchoCavePlugin(Star):
         try:
             return ZoneInfo(name)
         except Exception:
-            # 只提示一次，避免每条指令都刷日志（这里记录的是配置值，不是业务缓存）
             if getattr(self, "_tz_warned", None) != name:
                 self._tz_warned = name
                 logger.warning(
@@ -393,17 +344,10 @@ class EchoCavePlugin(Star):
     def _now(self) -> datetime:
         return datetime.now(self._tz())
 
-    def _today(self) -> str:
-        return self._now().strftime("%Y-%m-%d")
-
-    def _yesterday(self) -> str:
-        return (self._now().date() - timedelta(days=1)).strftime("%Y-%m-%d")
-
     def _timestamp(self) -> str:
         return self._now().isoformat(timespec="seconds")
 
     def _command_prefix(self) -> str:
-        """尽量取用 AstrBot 配置的唤醒前缀，取不到时退回 ``/``。"""
         try:
             prefixes = self.context.get_config().get("wake_prefix") or []
         except Exception:
@@ -418,7 +362,6 @@ class EchoCavePlugin(Star):
     # ------------------------------------------------------------------
     @staticmethod
     def _user_key(event: AstrMessageEvent) -> str:
-        """用户唯一键：同一平台内跨群共享积分。"""
         platform = event.get_platform_id() or event.get_platform_name()
         return f"{platform}:{event.get_sender_id()}"
 
@@ -426,15 +369,11 @@ class EchoCavePlugin(Star):
     def _is_admin(event: AstrMessageEvent) -> bool:
         try:
             return bool(event.is_admin())
-        except Exception:  # pragma: no cover - 兜底，避免事件对象异常导致崩溃
+        except Exception:  # pragma: no cover
             return str(getattr(event, "role", "")).lower() == "admin"
 
     @staticmethod
     def _payload(event: AstrMessageEvent, names: tuple[str, ...]) -> str:
-        """从消息中取出指令后面的原始内容（保留换行）。
-
-        与 AstrBot 的指令匹配规则保持一致：指令名后需跟空白或直接结束。
-        """
         text = (event.message_str or "").lstrip()
         for name in sorted(names, key=len, reverse=True):
             if text == name:
@@ -447,7 +386,6 @@ class EchoCavePlugin(Star):
 
     @staticmethod
     def _parse_id(token: str) -> int | None:
-        """把 ``#12`` / ``１２`` / ``12`` 解析为整数 ID。"""
         cleaned = token.strip().lstrip("#＃").strip()
         if not cleaned.isdigit():
             return None
@@ -474,7 +412,6 @@ class EchoCavePlugin(Star):
 
     @staticmethod
     def _describe_umo(umo: str) -> str:
-        """把 unified_msg_origin 转成易读的来源描述。"""
         parts = str(umo).split(":", 2)
         if len(parts) != 3:
             return str(umo)
@@ -484,7 +421,6 @@ class EchoCavePlugin(Star):
 
     @staticmethod
     def _echo_mode_label(echo: dict[str, Any]) -> str:
-        """列表里展示的投稿方式标签。"""
         if echo.get("mode") == MODE_PUBLIC:
             nickname = echo.get("nickname") or echo.get("author_name") or "匿名"
             return f"公开·{nickname}"
@@ -500,7 +436,6 @@ class EchoCavePlugin(Star):
         return items[start : start + page_size], page, total_pages
 
     async def _send_text(self, umo: str, text: str) -> bool:
-        """向指定会话主动发送一条文本消息。"""
         try:
             sent = await self.context.send_message(umo, MessageChain().message(text))
         except Exception:
@@ -514,7 +449,6 @@ class EchoCavePlugin(Star):
     async def _send_to_admins(
         self, text: str, event: AstrMessageEvent | None = None
     ) -> tuple[int, int]:
-        """把文本发送到所有审核目标，返回 (成功数, 失败数)。"""
         ok = 0
         failed = 0
         for umo in self._admin_targets(event):
@@ -523,58 +457,6 @@ class EchoCavePlugin(Star):
             else:
                 failed += 1
         return ok, failed
-
-    # ------------------------------------------------------------------
-    # 签到
-    # ------------------------------------------------------------------
-    @filter.command("签到", alias={"打卡"})
-    async def cmd_checkin(self, event: AstrMessageEvent):
-        """每日签到，领取积分。"""
-        key = self._user_key(event)
-        today = self._today()
-        points = self._checkin_points()
-
-        state = ""
-        balance = 0
-        streak = 0
-        async with self._store.transaction() as data:
-            user = user_record(data, key)
-            if user["last_checkin"] == today:
-                state = "repeat"
-                balance = user["points"]
-                streak = user["streak"]
-            else:
-                streak = 1
-                if user["last_checkin"] == self._yesterday():
-                    streak = user["streak"] + 1
-                user["last_checkin"] = today
-                user["streak"] = streak
-                user["total_checkin"] = user["total_checkin"] + 1
-                user["points"] = user["points"] + points
-                state = "ok"
-                balance = user["points"]
-
-        if state == "repeat":
-            yield event.plain_result(
-                f"今天已经签到过啦～\n"
-                f"当前积分：{balance}\n"
-                f"连续签到：{streak} 天\n"
-                f"明天再来吧！"
-            )
-            return
-
-        cost = self._submit_cost()
-        tip = (
-            f"再攒 {(cost - balance)} 分就可以投稿回声洞啦！"
-            if balance < cost
-            else "积分已达标，发送「回声投稿 内容」即可投稿。"
-        )
-        yield event.plain_result(
-            f"✅ 签到成功，获得 {points} 积分！\n"
-            f"当前积分：{balance}\n"
-            f"连续签到：{streak} 天\n"
-            f"{tip}"
-        )
 
     # ------------------------------------------------------------------
     # 投稿（匿名 / 公开）
@@ -638,53 +520,64 @@ class EchoCavePlugin(Star):
         cost = self._submit_cost()
         if mode == MODE_PUBLIC and not nickname:
             nickname = self._sanitize_nickname(self._default_nickname(event))
-        balance = 0
-        echo: dict[str, Any] | None = None
 
-        async with self._store.transaction() as data:
-            user = user_record(data, key)
-            balance = user["points"]
-            if balance >= cost:
-                user["points"] = balance - cost
-                balance = user["points"]
-                echo_id = int(data["next_id"])
-                data["next_id"] = echo_id + 1
-                echo = {
-                    "id": echo_id,
-                    "content": content,
-                    "mode": mode,
-                    "nickname": nickname if mode == MODE_PUBLIC else "",
-                    "author_key": key,
-                    "author_id": str(event.get_sender_id()),
-                    "author_name": event.get_sender_name()
-                    or str(event.get_sender_id()),
-                    "platform": event.get_platform_name(),
-                    "source_umo": event.unified_msg_origin,
-                    "status": STATUS_PENDING,
-                    "created_at": self._timestamp(),
-                    "reviewed_at": "",
-                    "reviewed_by": "",
-                    "reject_reason": "",
-                }
-                data["echoes"][str(echo_id)] = echo
+        fields = {
+            "content": content,
+            "mode": mode,
+            "nickname": nickname if mode == MODE_PUBLIC else "",
+            "author_key": key,
+            "author_id": str(event.get_sender_id()),
+            "author_name": event.get_sender_name() or str(event.get_sender_id()),
+            "platform": event.get_platform_name(),
+            "source_umo": event.unified_msg_origin,
+            "status": STATUS_PENDING,
+            "created_at": self._timestamp(),
+            "reviewed_at": "",
+            "reviewed_by": "",
+            "reject_reason": "",
+        }
 
-        if echo is None:
-            return (
-                f"积分不足：投稿需要 {cost} 积分，当前只有 {balance} 积分。\n"
-                f"发送「签到」可以每天领取 {self._checkin_points()} 积分。"
+        _api, bill_mode, free_reason = await self._points.resolve_mode(
+            self._require_points(), PLUGIN_NAME
+        )
+        charged = bill_mode == "points"
+        if free_reason:
+            logger.debug("回声洞：本次投稿免费，原因：%s", free_reason)
+
+        if not charged:
+            try:
+                echo = await self._store.create_echo(
+                    fields, payment={"mode": "free", "status": "none"}
+                )
+            except Exception:
+                logger.exception("回声洞：保存回声失败。")
+                return "投稿保存失败，请稍后重试。"
+            payment_warning = ""
+            balance: int | None = None
+        else:
+            echo, error, payment_warning, balance = await self._create_paid_echo(
+                event, fields, key, cost
             )
+            if echo is None:
+                return error
 
         sent, failed = await self._send_to_admins(
             self._render_review_message(echo), event
         )
 
-        mode_text = f"公开（{echo['nickname']}）" if mode == MODE_PUBLIC else "匿名"
-        lines = [
-            f"📨 投稿成功！编号 #{echo['id']}，已扣除 {cost} 积分。",
-            f"投稿方式：{mode_text}",
-            f"当前积分：{balance}",
-            "投稿已提交给管理员审核，通过后会进入回声洞。",
-        ]
+        mode_text = (
+            f"公开（{echo['nickname']}）" if mode == MODE_PUBLIC else "匿名"
+        )
+        if charged:
+            header = f"📨 投稿成功！编号 #{echo['id']}，已扣除 {cost} 积分。"
+        else:
+            header = f"📨 投稿成功！编号 #{echo['id']}（本次投稿免费）。"
+        lines = [header, f"投稿方式：{mode_text}"]
+        if balance is not None:
+            lines.append(f"当前积分：{balance}")
+        if payment_warning:
+            lines.append(payment_warning)
+        lines.append("投稿已提交给管理员审核，通过后会进入回声洞。")
         if sent == 0:
             lines.append(
                 "⚠️ 暂时未能通知到审核目标，管理员可发送「回声管理」查看待审核投稿。"
@@ -693,32 +586,88 @@ class EchoCavePlugin(Star):
             lines.append(f"⚠️ 有 {failed} 个审核目标通知失败，其余已送达。")
         return "\n".join(lines)
 
+    async def _create_paid_echo(
+        self,
+        event: AstrMessageEvent,
+        fields: dict[str, Any],
+        key: str,
+        cost: int,
+    ) -> tuple[dict[str, Any] | None, str, str, int | None]:
+        """预留 → 写回声 → 结算。返回 (echo, error, warning, balance)。"""
+        request_id = f"echo-{uuid.uuid4().hex}"
+        try:
+            await self._points.reserve(key, cost, request_id, reason="echo_submit")
+        except InsufficientPointsError as exc:
+            return (
+                None,
+                f"积分不足：投稿需要 {cost} 积分，当前可用 {exc.available} 积分。\n"
+                "发送「签到」可以每天领取积分。",
+                "",
+                None,
+            )
+        except PointsClientError as exc:
+            logger.warning("回声洞：预留积分失败：%s", exc)
+            return (
+                None,
+                "积分服务暂时不可用，请稍后再试。",
+                "",
+                None,
+            )
+
+        try:
+            echo = await self._store.create_echo(
+                fields,
+                payment={
+                    "mode": "points",
+                    "status": "held",
+                    "reservation_id": request_id,
+                    "amount": cost,
+                },
+            )
+        except Exception:
+            logger.exception("回声洞：保存回声失败，释放预留 %s。", request_id)
+            with contextlib.suppress(PointsClientError):
+                await self._points.release(request_id, reason="echo_write_failed")
+            return None, "投稿保存失败，请稍后重试（积分已退回）。", "", None
+
+        warning = ""
+        try:
+            await self._points.commit(request_id)
+        except PointsClientError:
+            logger.exception("回声洞：结算预留 %s 失败，等待启动对账。", request_id)
+            await self._store.update_payment(echo["id"], status="commit_failed")
+            warning = "⚠️ 积分结算暂未完成，系统会自动重试（不会重复扣分）。"
+        else:
+            await self._store.update_payment(
+                echo["id"], status="settled", settled_at=self._timestamp()
+            )
+
+        try:
+            balance = await self._points.get_points(key)
+        except PointsClientError:
+            balance = None
+        return echo, "", warning, balance
+
     def _submit_usage(self, mode: str) -> str:
         prefix = self._command_prefix()
+        cost_line = (
+            f"积分模式下需要 {self._submit_cost()} 积分"
+            "（未安装/未链接积分插件或收费开关关闭时免费）。"
+        )
         if mode == MODE_PUBLIC:
             return (
                 f"用法：{prefix}公开投稿 <内容> [| 昵称]\n"
                 "昵称也可以写在最后一行：昵称：xxx（不填则使用你的群昵称）\n"
                 f"字数限制：{self._min_length()}-{self._max_length()} 字，"
-                f"昵称最多 {self._max_nickname_length()} 字，"
-                f"需要 {self._submit_cost()} 积分。"
+                f"昵称最多 {self._max_nickname_length()} 字，{cost_line}"
             )
         return (
             f"用法：{prefix}回声投稿 <内容>\n"
-            f"字数限制：{self._min_length()}-{self._max_length()} 字，"
-            f"需要 {self._submit_cost()} 积分。"
+            f"字数限制：{self._min_length()}-{self._max_length()} 字，{cost_line}"
         )
 
     def _split_public_payload(self, raw: str) -> tuple[str, str]:
-        """拆分公开投稿的正文与自定义昵称。
-
-        支持两种写法：
-
-        1. 最后一行写 ``昵称：xxx``（也接受 ``nick:xxx``）；
-        2. 末尾用 ``|`` 或 ``｜`` 分隔，例如 ``内容 | 昵称``。
-
-        没有指定昵称时昵称为空字符串，由调用方补默认昵称。
-        """
+        """拆分公开投稿的正文与自定义昵称。"""
         text = raw.strip()
         if not text:
             return "", ""
@@ -754,6 +703,17 @@ class EchoCavePlugin(Star):
             mode_text = f"公开（昵称：{nickname}）"
         else:
             mode_text = "匿名"
+        payment = echo.get("payment") or {}
+        if payment.get("mode") == "points":
+            status_label = {
+                "settled": "已结算",
+                "held": "待结算",
+                "commit_failed": "结算待重试",
+                "failed": "结算失败",
+            }.get(str(payment.get("status")), "处理中")
+            payment_text = f"积分（{status_label} {payment.get('amount', '?')}）"
+        else:
+            payment_text = "免费"
         return "\n".join(
             [
                 "📥 收到一条回声洞投稿，请审核",
@@ -763,6 +723,7 @@ class EchoCavePlugin(Star):
                 f"来源：{self._describe_umo(echo['source_umo'])}",
                 f"时间：{self._fmt_time(echo['created_at'])}",
                 f"字数：{len(echo['content'])}/{self._max_length()}",
+                f"计费：{payment_text}",
                 "────────",
                 echo["content"],
                 "────────",
@@ -823,8 +784,7 @@ class EchoCavePlugin(Star):
             yield event.plain_result(
                 "你还没有投稿过回声洞～\n"
                 f"匿名投稿：{self._command_prefix()}回声投稿 内容\n"
-                f"公开投稿：{self._command_prefix()}公开投稿 内容 | 昵称\n"
-                f"每次消耗 {self._submit_cost()} 积分。"
+                f"公开投稿：{self._command_prefix()}公开投稿 内容 | 昵称"
             )
             return
 
@@ -887,7 +847,7 @@ class EchoCavePlugin(Star):
                 f"#{echo_id} 不是你投稿的，只有投稿人或管理员才能删除。"
             )
             return
-        if removed is None:  # pragma: no cover - 理论上不可达，兜底避免异常
+        if removed is None:  # pragma: no cover
             yield event.plain_result(f"删除 #{echo_id} 失败，请稍后重试。")
             return
 
@@ -912,7 +872,6 @@ class EchoCavePlugin(Star):
             return
 
         action, id_token = tokens[0], tokens[1]
-        # 兼容「回声审核 12 通过」的写法
         if self._parse_id(action) and not self._parse_id(id_token):
             action, id_token = id_token, action
 
@@ -958,12 +917,10 @@ class EchoCavePlugin(Star):
         if error:
             yield event.plain_result(error)
             return
-
-        if updated is None:  # pragma: no cover - 理论上不可达，兜底避免异常
+        if updated is None:  # pragma: no cover
             yield event.plain_result(f"审核 #{echo_id} 失败，请稍后重试。")
             return
 
-        # 先通知投稿人，再回复审核管理员，避免依赖生成器的消费方式
         await self._notify_review_result(updated)
 
         if approve:
@@ -1058,146 +1015,72 @@ class EchoCavePlugin(Star):
         yield event.plain_result("\n".join(lines))
 
     # ------------------------------------------------------------------
-    # 管理（管理员）：调整积分
+    # 管理：投稿收费开关（运营者级）
     # ------------------------------------------------------------------
-    _POINTS_COMMANDS = {
-        "add": ("积分增加", "增加积分", "加积分"),
-        "reduce": ("积分减少", "减少积分", "减积分"),
-        "set": ("积分设置", "设置积分", "设积分"),
-    }
-
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("积分增加", alias={"增加积分", "加积分"})
-    async def cmd_points_add(self, event: AstrMessageEvent):
-        """给指定 QQ 号增加积分；不填 QQ 号时默认给自己。"""
-        yield event.plain_result(await self._change_points(event, "add"))
-
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("积分减少", alias={"减少积分", "减积分"})
-    async def cmd_points_reduce(self, event: AstrMessageEvent):
-        """给指定 QQ 号减少积分；不填 QQ 号时默认给自己。"""
-        yield event.plain_result(await self._change_points(event, "reduce"))
-
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("积分设置", alias={"设置积分", "设积分"})
-    async def cmd_points_set(self, event: AstrMessageEvent):
-        """把指定 QQ 号的积分设置为指定值；不填 QQ 号时默认给自己。"""
-        yield event.plain_result(await self._change_points(event, "set"))
-
-    async def _change_points(self, event: AstrMessageEvent, mode: str) -> str:
-        """执行加/减/设积分，返回给管理员的结果文本。"""
-        if not self._is_admin(event):
-            return "只有管理员才能调整积分。"
-
-        payload = self._payload(event, self._POINTS_COMMANDS[mode])
-        tokens = payload.split()
-        if not tokens:
-            return self._points_usage(mode)
-
-        raw_amount = tokens[0].strip().lstrip("+")
-        amount = self._parse_amount(raw_amount)
-        if amount is None:
-            if raw_amount.isdigit():
-                return f"数量不能超过 {MAX_USER_POINTS}。"
-            return self._points_usage(mode)
-
-        target_key = self._resolve_target_key(
-            event, tokens[1] if len(tokens) > 1 else ""
-        )
-        if target_key is None:
-            return (
-                "QQ 号格式不正确，可以是数字或「平台:号码」，"
-                f"例如 {self._command_prefix()}积分增加 10 123456。"
-            )
-
-        capped = False
-        try:
-            if mode == "add":
-                change = await self.points_api.add_points(target_key, amount)
-            elif mode == "reduce":
-                change = await self.points_api.reduce_points(target_key, amount)
-            else:
-                change = await self.points_api.set_points(target_key, amount)
-        except PointsAPIError as exc:
-            return f"调整积分失败：{exc}"
-        before, after = change.before, change.after
-        if mode == "add" and before + amount > MAX_USER_POINTS:
-            capped = True
-
-        label = self._target_label(event, target_key)
-        note = f"（积分上限 {MAX_USER_POINTS}）" if capped else ""
-        if mode == "add":
-            return f"✅ 已为「{label}」增加 {amount} 积分：{before} → {after}{note}"
-        if mode == "reduce":
-            return f"✅ 已为「{label}」减少 {amount} 积分：{before} → {after}"
-        return f"✅ 已将「{label}」的积分设置为 {amount}：{before} → {after}{note}"
-
-    def _points_usage(self, mode: str) -> str:
+    @filter.command("回声积分开关", alias={"积分开关"})
+    async def cmd_points_toggle(self, event: AstrMessageEvent):
+        """开启/关闭本插件的投稿收费（需要已链接积分插件）。"""
+        payload = self._payload(event, ("回声积分开关", "积分开关"))
+        token = payload.split()[0].lower() if payload.split() else ""
         prefix = self._command_prefix()
-        name = {"add": "积分增加", "reduce": "积分减少", "set": "积分设置"}[mode]
-        return (
-            f"用法：{prefix}{name} <数量> [QQ号]\n"
-            "不填 QQ 号时，默认修改你自己的积分。\n"
-            f"数量范围 0-{MAX_USER_POINTS}。"
-        )
-
-    @staticmethod
-    def _parse_amount(token: str) -> int | None:
-        """解析积分数量，非法或超出上限时返回 None。"""
-        cleaned = token.strip().lstrip("+").replace("，", "").replace(",", "")
-        if not cleaned.isdigit():
-            return None
-        value = int(cleaned)
-        return value if 0 <= value <= MAX_USER_POINTS else None
-
-    def _resolve_target_key(self, event: AstrMessageEvent, token: str) -> str | None:
-        """把「QQ号」或「平台:号码」解析为用户键；留空表示管理员自己。"""
-        token = token.strip().lstrip("@").strip().replace("：", ":")
-        if not token or token in {"我", "自己", "me", "self"}:
-            return self._user_key(event)
-        if ":" in token:
-            platform, _, uid = token.partition(":")
-            platform, uid = platform.strip(), uid.strip()
-            if not platform or not uid:
-                return None
-            return f"{platform}:{uid}"
-        return f"{event.get_platform_id() or event.get_platform_name()}:{token}"
-
-    def _target_label(self, event: AstrMessageEvent, key: str) -> str:
-        """把用户键转成回复里易读的称呼。"""
-        if key == self._user_key(event):
-            return "你"
-        platform, _, uid = key.partition(":")
-        current = event.get_platform_id() or event.get_platform_name()
-        if platform == "aiocqhttp":
-            return f"QQ {uid}"
-        if platform == current:
-            return f"用户 {uid}"
-        return f"用户 {uid}（{platform}）"
-
-    # ------------------------------------------------------------------
-    # 积分查询
-    # ------------------------------------------------------------------
-    @filter.command("积分", alias={"我的积分", "查询积分"})
-    async def cmd_points(self, event: AstrMessageEvent):
-        """查询自己的积分与今日签到状态。"""
-        profile = await self.points_api.get_profile(self._user_key(event))
-        points = int(profile["points"])
-        streak = int(profile["streak"])
-        checked_in = bool(profile["checked_in_today"])
-        cost = self._submit_cost()
-
-        lines = [
-            f"💰 我的积分：{points}",
-            f"投稿消耗：{cost} 积分/条",
-            f"今日签到：{'已签到 ✅' if checked_in else '未签到'}",
-            f"连续签到：{streak} 天",
-        ]
-        if checked_in:
-            lines.append(f"签到奖励：{self._checkin_points()} 积分/天")
+        if not token:
+            yield event.plain_result(await self._toggle_status_text())
+            return
+        if token in TOGGLE_ON_WORDS:
+            value = True
+        elif token in TOGGLE_OFF_WORDS:
+            value = False
         else:
-            lines.append(f"发送「签到」领取 {self._checkin_points()} 积分。")
+            yield event.plain_result(
+                f"用法：{prefix}回声积分开关 [开|关]\n"
+                f"不带参数时查看当前状态。\n{await self._toggle_status_text()}"
+            )
+            return
+
+        persist_ok = await self._persist_require_points(value)
+        lines = [f"✅ 已{'开启' if value else '关闭'}回声洞投稿收费。"]
+        if not persist_ok:
+            lines.append("⚠️ 配置写回失败，当前进程内已生效；请检查文件权限。")
+        lines.append(await self._toggle_status_text())
         yield event.plain_result("\n".join(lines))
+
+    async def _persist_require_points(self, value: bool) -> bool:
+        self.config["require_points"] = value
+        for attr in ("save_config_async", "save_config"):
+            saver = getattr(self.config, attr, None)
+            if saver is None:
+                continue
+            try:
+                try:
+                    result = saver()
+                except TypeError:
+                    result = saver({"require_points": value})
+                if inspect.isawaitable(result):
+                    await result
+                return True
+            except Exception:
+                logger.exception("回声洞：保存配置 require_points 失败。")
+                return False
+        return True
+
+    async def _toggle_status_text(self) -> str:
+        api = self._points.resolve()
+        if api is None:
+            mode = "当前模式：免费（未安装/未启用积分插件）"
+        else:
+            linked = await self._points.is_linked(PLUGIN_NAME)
+            if not linked:
+                mode = "当前模式：免费（积分插件未链接）"
+            elif self._require_points():
+                mode = f"当前模式：收费（{self._submit_cost()} 积分/条）"
+            else:
+                mode = "当前模式：免费（收费开关已关闭）"
+        return (
+            f"{mode}\n"
+            f"收费开关：{'开' if self._require_points() else '关'}\n"
+            f"修改：{self._command_prefix()}回声积分开关 开|关"
+        )
 
     # ------------------------------------------------------------------
     # 帮助
@@ -1208,13 +1091,19 @@ class EchoCavePlugin(Star):
         prefix = self._command_prefix()
         min_length = self._min_length()
         max_length = self._max_length()
+        _, bill_mode, _ = await self._points.resolve_mode(
+            self._require_points(), PLUGIN_NAME
+        )
+        billing_text = (
+            f"积分模式 {self._submit_cost()} 积分"
+            if bill_mode == "points"
+            else "免费"
+        )
         text = "\n".join(
             [
                 "📖 回声洞指令说明",
-                f"{prefix}签到 —— 每日签到领取 {self._checkin_points()} 积分",
-                f"{prefix}积分 —— 查看积分与签到状态",
                 "",
-                f"{prefix}回声投稿 内容 —— 匿名投稿（{self._submit_cost()} 积分）",
+                f"{prefix}回声投稿 内容 —— 匿名投稿",
                 f"{prefix}公开投稿 内容 [| 昵称] —— 公开昵称投稿",
                 f"    字数要求：{min_length}-{max_length} 字，"
                 f"昵称最多 {self._max_nickname_length()} 字",
@@ -1226,31 +1115,14 @@ class EchoCavePlugin(Star):
                 f"{prefix}回声审核 通过|拒绝 编号 [理由] —— 审核投稿",
                 f"{prefix}回声管理 [全部|待审核|已通过|已拒绝] [页码] —— 查询全部投稿",
                 f"{prefix}删除回声 编号 —— 删除任意投稿",
-                f"{prefix}积分增加|减少|设置 数量 [QQ号] —— 调整积分",
-                "    不填 QQ 号时，默认修改你自己的积分。",
+                f"{prefix}回声积分开关 开|关 —— 控制投稿是否收费",
+                "",
+                "签到与积分已拆分到「积分中心」插件：",
+                "    安装并链接 astrbot_plugin_points 后，可使用「签到」「积分」。",
+                f"    未安装/未链接时，投稿免费；当前投稿费用：{billing_text}。",
             ]
         )
         yield event.plain_result(text)
 
 
-def get_points_api(context: Context) -> EchoCavePointsAPI | None:
-    """从 AstrBot 的 Context 取出回声洞积分接口。
-
-    其他插件可以直接调用本函数，也可以按同样的方式自行从插件注册表获取::
-
-        meta = context.get_registered_star("astrbot_plugin_echo_cave")
-        api = meta.star_cls.points_api if meta and meta.star_cls else None
-
-    Returns:
-        积分接口；插件未加载、被禁用或尚未初始化时返回 ``None``。
-    """
-    try:
-        metadata = context.get_registered_star(PLUGIN_NAME)
-    except Exception:
-        return None
-    if metadata is None or getattr(metadata, "activated", True) is False:
-        return None
-    star = getattr(metadata, "star_cls", None)
-    if star is None:
-        return None
-    return getattr(star, "points_api", None)
+__all__ = ["EchoCavePlugin", "get_points_api"]

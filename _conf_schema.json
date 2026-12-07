@@ -11,26 +11,22 @@
     "hint": "投稿会发送到这个群进行审核；留空则不发送到群。请填写纯数字群号。",
     "default": ""
   },
-  "checkin_points": {
-    "type": "int",
-    "description": "每日签到获得的积分",
-    "default": 10,
-    "slider": {
-      "min": 0,
-      "max": 100,
-      "step": 1
-    }
-  },
   "submit_cost": {
     "type": "int",
-    "description": "投稿消耗的积分",
-    "hint": "积分达到该值才能投稿，投稿成功后立即扣除；审核不通过不会退还。",
+    "description": "积分模式下的投稿费用",
+    "hint": "仅在已安装并链接「积分中心」插件、且本插件收费开关开启时生效；审核不通过不会退还。",
     "default": 30,
     "slider": {
       "min": 0,
       "max": 200,
       "step": 1
     }
+  },
+  "require_points": {
+    "type": "bool",
+    "description": "已链接积分插件时是否收费",
+    "hint": "关闭后投稿免费；未安装/未链接积分插件时始终免费。管理员也可用「回声积分开关」修改。",
+    "default": true
   },
   "min_length": {
     "type": "int",
@@ -45,7 +41,7 @@
   "max_length": {
     "type": "int",
     "description": "投稿最多字数",
-    "hint": "按字符数计算（中文一个字算一个字符），超出会被拒绝且不扣除积分。",
+    "hint": "按字符数计算（中文一个字算一个字符），超出会被拒绝。",
     "default": 200,
     "slider": {
       "min": 10,
@@ -56,7 +52,7 @@
   "max_nickname_length": {
     "type": "int",
     "description": "公开投稿自定义昵称最多字数",
-    "hint": "仅对「公开投稿」生效；超长会拒绝投稿且不扣积分。",
+    "hint": "仅对「公开投稿」生效；超长会拒绝投稿。",
     "default": 12,
     "slider": {
       "min": 1,
@@ -82,8 +78,8 @@
   },
   "timezone": {
     "type": "string",
-    "description": "签到判定使用的时区",
-    "hint": "IANA 时区名，例如 Asia/Shanghai。留空则使用服务器系统时区。",
+    "description": "时间显示使用的时区",
+    "hint": "IANA 时区名，例如 Asia/Shanghai。留空则使用服务器系统时区。签到判定时区请在「积分中心」插件里单独配置。",
     "default": ""
   }
 }
