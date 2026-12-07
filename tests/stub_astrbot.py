@@ -10,6 +10,7 @@ import logging
 import sys
 import types
 from pathlib import Path
+from types import SimpleNamespace
 
 
 class AstrBotConfig(dict):
@@ -86,6 +87,20 @@ def get_astrbot_data_path() -> str:
     return str(Path.cwd() / "data")
 
 
+class _SimpleResponse:
+    def __init__(self, data, status_code=200):
+        self.data = data
+        self.status_code = status_code
+
+
+def json_response(data, status_code=200):
+    return _SimpleResponse(data, status_code)
+
+
+def error_response(message, status_code=400):
+    return _SimpleResponse({"error": message}, status_code)
+
+
 def install() -> None:
     """把桩模块注入 sys.modules。"""
     astrbot = types.ModuleType("astrbot")
@@ -107,6 +122,11 @@ def install() -> None:
     star.Star = Star
     star.__path__ = []
 
+    web = types.ModuleType("astrbot.api.web")
+    web.json_response = json_response
+    web.error_response = error_response
+    web.request = SimpleNamespace(username=None)
+
     core = types.ModuleType("astrbot.core")
     core.__path__ = []
     core_utils = types.ModuleType("astrbot.core.utils")
@@ -119,6 +139,7 @@ def install() -> None:
         "astrbot.api": api,
         "astrbot.api.event": event,
         "astrbot.api.star": star,
+        "astrbot.api.web": web,
         "astrbot.core": core,
         "astrbot.core.utils": core_utils,
         "astrbot.core.utils.astrbot_path": astrbot_path,
@@ -129,5 +150,6 @@ def install() -> None:
     astrbot.core = core
     api.event = event
     api.star = star
+    api.web = web
     core.utils = core_utils
     core_utils.astrbot_path = astrbot_path
